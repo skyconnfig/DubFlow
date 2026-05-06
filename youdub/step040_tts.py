@@ -1,0 +1,162 @@
+import json
+import os
+import re
+import librosa
+
+from loguru import logger
+import numpy as np
+
+from .utils import save_wav, save_wav_norm
+from .cn_tx import TextNorm
+from audiostretchy.stretch import stretch_audio
+
+# Lazy imports to avoid dependency issues
+bytedance_tts = None
+xtts_tts = None
+
+def _get_bytedance_tts():
+    global bytedance_tts
+    if bytedance_tts is None:
+        from .step041_tts_bytedance import tts as bytedance_tts_func
+        bytedance_tts = bytedance_tts_func
+    return bytedance_tts
+
+def _get_xtts_tts():
+    global xtts_tts
+    if xtts_tts is None:
+        from .step042_tts_xtts import tts as xtts_tts_func
+        xtts_tts = xtts_tts_func
+    return xtts_tts
+
+normalizer = TextNorm()
+def preprocess_text(text):
+    # 清理各种中英文引号
+    quotes = ['"', '"', '“', '”', "'", "'", '‘', '’', '«', '»', '《', '》']
+    text = text.strip()
+    changed = True
+    while changed:
+        changed = False
+        for q in quotes:
+            if text.startswith(q):
+                text = text[len(q):].strip()
+                changed = True
+            if text.endswith(q):
+                text = text[:-len(q)].strip()
+                changed = True
+    text = text.strip()
+    text = text.replace('AI', '人工智能')
+    text = re.sub(r'(?<!^)([A-Z])', r' \1', text)
+    text = normalizer(text)
+    # 使用正则表达式在字母和数字之间插入空格
+    text = re.sub(r'(?<=[a-zA-Z])(?=\d)|(?<=\d)(?=[a-zA-Z])', ' ', text)
+    return text
+    
+    
+def adjust_audio_length(wav_path, desired_length, sample_rate = 24000, min_speed_factor = 0.6, max_speed_factor = 1.1):
+    wav, sample_rate = librosa.load(wav_path, sr=sample_rate)
+    current_length = len(wav)/sample_rate
+    speed_factor = max(
+        min(desired_length / current_length, max_speed_factor), min_speed_factor)
+    desired_length = current_length * speed_factor
+    target_path = wav_path.replace('.wav', f'_adjusted.wav')
+    stretch_audio(wav_path, target_path, ratio=speed_factor, sample_rate=sample_rate)
+    wav, sample_rate = librosa.load(target_path, sr=sample_rate)
+    return wav[:int(desired_length*sample_rate)], desired_length
+
+def generate_wavs(folder, force_bytedance=False):
+    transcript_path = os.path.join(folder, 'translation.json')
+    output_folder = os.path.join(folder, 'wavs')
+    if not os.path.exists(output_folder):
+        os.makedirs(output_folder)
+    with open(transcript_path, 'r', encoding='utf-8') as f:
+        transcript = json.load(f)
+    speakers = set()
+    
+    for line in transcript:
+        speakers.add(line['speaker'])
+    num_speakers = len(speakers)
+    logger.info(f'Found {num_speakers} speakers')
+    
+    from concurrent.futures import ThreadPoolExecutor
+    
+    # 1. 并行生成原始音频文件
+    def tts_worker(idx_line):
+        idx, line = idx_line
+        speaker = line['speaker']
+        text = preprocess_text(line['translation'])
+        output_path = os.path.join(output_folder, f'{str(idx).zfill(4)}.wav')
+        speaker_wav = os.path.join(folder, 'SPEAKER', f'{speaker}.wav')
+        
+        # Use XTTS (local model) by default, unless force_bytedance=True
+        if force_bytedance:
+            bytedance_func = _get_bytedance_tts()
+            bytedance_func(text, output_path, speaker_wav, voice_type='BV701_streaming')
+        else:
+            xtts_func = _get_xtts_tts()
+            xtts_func(text, output_path, speaker_wav)
+        return idx, output_path
+
+    logger.info(f"Starting parallel TTS generation with ThreadPoolExecutor...")
+    # 由于 XTTS 需要 GPU 锁，实际推理是串行的。
+    # 使用少量线程做文件读取/预处理的重叠，避免过多线程抢锁带来的开销。
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        list(executor.map(tts_worker, enumerate(transcript)))
+
+    # 2. 顺序调整音频长度并拼接
+    full_wav = np.zeros((0, ))
+    for i, line in enumerate(transcript):
+        output_path = os.path.join(output_folder, f'{str(i).zfill(4)}.wav')
+        
+        start = line['start']
+        end = line['end']
+        length = end - start
+        last_end = len(full_wav) / 24000
+        
+        if start > last_end:
+            full_wav = np.concatenate((full_wav, np.zeros((int((start - last_end) * 24000), ))))
+        
+        start = len(full_wav) / 24000
+        line['start'] = start
+        
+        if i < len(transcript) - 1:
+            next_line = transcript[i+1]
+            next_end = next_line['end']
+            end = min(start + length, next_end)
+            
+        wav, length = adjust_audio_length(output_path, end - start)
+        full_wav = np.concatenate((full_wav, wav))
+        line['end'] = start + length
+        
+    vocal_wav, sr = librosa.load(os.path.join(folder, 'audio_vocals.wav'), sr=24000)
+    full_wav = full_wav / np.max(np.abs(full_wav)) * np.max(np.abs(vocal_wav))
+    save_wav(full_wav, os.path.join(folder, 'audio_tts.wav'))
+    with open(transcript_path, 'w', encoding='utf-8') as f:
+        json.dump(transcript, f, indent=2, ensure_ascii=False)
+    
+    instruments_wav, sr = librosa.load(os.path.join(folder, 'audio_instruments.wav'), sr=24000)
+    len_full_wav = len(full_wav)
+    len_instruments_wav = len(instruments_wav)
+    
+    if len_full_wav > len_instruments_wav:
+        # 如果 full_wav 更长，将 instruments_wav 延伸到相同长度
+        instruments_wav = np.pad(
+            instruments_wav, (0, len_full_wav - len_instruments_wav), mode='constant')
+    elif len_instruments_wav > len_full_wav:
+        # 如果 instruments_wav 更长，将 full_wav 延伸到相同长度
+        full_wav = np.pad(
+            full_wav, (0, len_instruments_wav - len_full_wav), mode='constant')
+    combined_wav = full_wav + instruments_wav
+    # combined_wav /= np.max(np.abs(combined_wav))
+    save_wav_norm(combined_wav, os.path.join(folder, 'audio_combined.wav'))
+    logger.info(f'Generated {os.path.join(folder, "audio_combined.wav")}')
+        
+
+def generate_all_wavs_under_folder(root_folder, force_bytedance=False):
+    for root, dirs, files in os.walk(root_folder):
+        if 'translation.json' in files and 'audio_combined.wav' not in files:
+            generate_wavs(root, force_bytedance)
+    return f'Generated all wavs under {root_folder}'
+
+if __name__ == '__main__':
+    folder = r'videos\TED-Ed\20211214 Would you raise the bird that murdered your children？ - Steve Rothstein'
+    generate_wavs(folder, force_bytedance=False)

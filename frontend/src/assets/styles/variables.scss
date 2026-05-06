@@ -1,0 +1,44 @@
+// ============================================================
+// SCSS 变量 — 全局主题令牌
+// ============================================================
+
+// ---- 主色 ----
+$primary-color: #18A058;
+$primary-hover: #36AD6A;
+$primary-active: #0E7A42;
+$primary-bg: rgba(24, 160, 88, 0.08);
+
+// ---- 中性色 ----
+$text-base: #1F2937;
+$text-secondary: #6B7280;
+$text-muted: #9CA3AF;
+$border-color: #E5E7EB;
+$bg-page: #F3F4F6;
+$bg-white: #FFFFFF;
+$bg-sidebar: #111827;
+
+// ---- 功能色 ----
+$success: #18A058;
+$warning: #F59E0B;
+$error: #EF4444;
+$info: #3B82F6;
+
+// ---- 尺寸 ----
+$sidebar-width: 240px;
+$sidebar-collapsed-width: 64px;
+$header-height: 56px;
+$tabs-height: 40px;
+$border-radius: 6px;
+
+// ---- 阴影 ----
+$shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.05);
+$shadow-md: 0 4px 6px rgba(0, 0, 0, 0.07);
+$shadow-lg: 0 10px 15px rgba(0, 0, 0, 0.1);
+
+// ---- 过渡 ----
+$transition-fast: 0.2s ease;
+$transition-normal: 0.3s ease;
+
+// ---- 断点 ----
+$bp-mobile: 768px;
+$bp-tablet: 1024px;
